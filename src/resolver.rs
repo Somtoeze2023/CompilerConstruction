@@ -8,15 +8,29 @@ use crate::ast::{Expr, Function, Program, Resolved, Stmt};
 /// which is what makes mutual recursion legal, so a name that matches no local is a
 /// global by construction. Spec section 7.
 pub fn resolve(program: &mut Program) {
-    // TODO(you): spec 7, 'The resolver': walk every function body in its own frame (4.3), then
-    //            the script. A function's body sees its own scopes and the globals and nothing
-    //            between.
-    todo!("resolve")
+    let mut resolver = Resolver::default();
+
+    for function in &mut program.functions {
+        resolver.locals.clear();
+        resolver.depth = 1;
+
+        for (slot, param) in function.params.iter().enumerate() {
+            resolver.declare(param);
+            resolver.locals[slot].initialised = true;
+        }
+        resolver.depth = 1;
+        resolver.statements(&mut function.body);
+    }
+
+    resolver.locals.clear();
+    resolver.depth = 0;
+    resolver.statements(&mut program.stmts);
 }
 
 struct Local {
     name: String,
     scope: usize,
+    slot: usize,
     /// False between `declare` and `define`, so a binding is invisible while its own
     /// initialiser is resolved and `var a = a + 1;` reads the enclosing `a` (section 4.2).
     initialised: bool,
@@ -36,28 +50,51 @@ impl Resolver {
     /// Returns how many locals the scope held: the number of `Pop`s the bytecode
     /// compiler owes for leaving it.
     fn end_scope(&mut self) -> usize {
-        // TODO(you): close a scope and report how many locals died in it, which is how many
-        //            Pops the bytecode compiler owes.
-        todo!("end_scope")
+        let count = self.locals.iter().rev()
+            .take_while(|local| local.scope == self.depth)
+            .count();
+        self.locals.truncate(self.locals.len() - count);
+        self.depth -= 1;
+        count
     }
 
     fn declare(&mut self, name: &str) {
-        // TODO(you): introduce a binding that is not usable yet; its own initialiser must not
-        //            see it (4.2).
-        todo!("declare")
+        let slot = self.locals.iter().filter(|local| local.scope > 0).count();
+        self.locals.push(Local {
+            name: name.to_string(),
+            scope: self.depth,
+            slot,
+            initialised: false,
+        });
     }
 
     /// `None` at the top level of the script, where a declaration is a global.
     fn define(&mut self, name: &str) -> Option<usize> {
-        // TODO(you): make it usable, and hand back its stack slot.
-        todo!("define")
+        let slot = self.locals.len().checked_sub(1)?;
+        let local_slot = self.locals[slot].slot;
+        if let Some(local) = self.locals.get_mut(slot) {
+            if local.name == name {
+                local.initialised = true;
+            }
+        }
+        if self.depth == 0 {
+            None
+        } else {
+            Some(local_slot)
+        }
     }
 
     /// Innermost first, so the nearest declaration wins and an outer one stays shadowed.
     fn lookup(&self, name: &str) -> Resolved {
-        // TODO(you): innermost binding first, skipping any still initialising. A name that
-        //            matches no local is a global (spec 7).
-        todo!("lookup")
+        for local in self.locals.iter().rev() {
+            if local.scope > 0 && local.name == name && local.initialised {
+                return Resolved::Local {
+                    depth: self.depth.saturating_sub(local.scope),
+                    slot: local.slot,
+                };
+            }
+        }
+        Resolved::Global
     }
 
     fn statements(&mut self, stmts: &mut [Stmt]) {

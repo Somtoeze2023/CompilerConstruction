@@ -45,18 +45,156 @@ struct Vm {
 
 impl Vm {
     fn run(&mut self) -> Result<(), RuntimeError> {
-        // TODO(you): the dispatch loop: one match over Op. Spec 6.1 requires it to print
-        //            exactly what the interpreter prints, down to the exit code.
-        todo!("Vm::run")
+        loop {
+            let function = self.frame().function;
+            let ip = self.frame().ip;
+            let (op, line) = {
+                let chunk = self.chunk(function);
+                (chunk.code[ip], chunk.lines[ip])
+            };
+            let constant_value = match op {
+                Op::Constant(index) => Some(self.chunk(function).constants[index].clone()),
+                _ => None,
+            };
+            self.frame_mut().ip += 1;
+
+            match op {
+                Op::Constant(index) => {
+                    self.stack.push(constant_value.expect("constant instruction has a value"));
+                }
+                Op::Nil => self.stack.push(Value::Nil),
+                Op::True => self.stack.push(Value::Bool(true)),
+                Op::False => self.stack.push(Value::Bool(false)),
+                Op::Pop => {
+                    self.pop();
+                }
+                Op::DefineGlobal(index) => {
+                    let name = self.name(function, index);
+                    let value = self.pop();
+                    self.globals.insert(name, value);
+                }
+                Op::GetGlobal(index) => {
+                    let name = self.name(function, index);
+                    let value = self.globals.get(&name).cloned()
+                        .ok_or_else(|| undefined(line, &name))?;
+                    self.stack.push(value);
+                }
+                Op::SetGlobal(index) => {
+                    let name = self.name(function, index);
+                    if !self.globals.contains_key(&name) {
+                        return Err(undefined(line, &name));
+                    }
+                    let value = self.peek().clone();
+                    self.globals.insert(name, value);
+                }
+                Op::GetLocal(slot) => {
+                    let base = self.frame().base;
+                    let value = self.stack[base + slot].clone();
+                    self.stack.push(value);
+                }
+                Op::SetLocal(slot) => {
+                    let base = self.frame().base;
+                    let value = self.peek().clone();
+                    self.stack[base + slot] = value;
+                }
+                Op::Equal => {
+                    let (a, b) = self.pop_two();
+                    self.stack.push(Value::Bool(a == b));
+                }
+                Op::NotEqual => {
+                    let (a, b) = self.pop_two();
+                    self.stack.push(Value::Bool(a != b));
+                }
+                Op::Greater => self.compare(line, |a, b| a > b)?,
+                Op::GreaterEqual => self.compare(line, |a, b| a >= b)?,
+                Op::Less => self.compare(line, |a, b| a < b)?,
+                Op::LessEqual => self.compare(line, |a, b| a <= b)?,
+                Op::Add => {
+                    let (a, b) = self.pop_two();
+                    match (a, b) {
+                        (Value::Number(a), Value::Number(b)) => {
+                            self.stack.push(Value::Number(a + b));
+                        }
+                        (Value::Str(a), Value::Str(b)) => {
+                            self.stack.push(Value::Str(a + &b));
+                        }
+                        _ => return Err(error(line, "Operands must be two numbers or two strings.")),
+                    }
+                }
+                Op::Subtract => self.arith(line, |a, b| a - b)?,
+                Op::Multiply => self.arith(line, |a, b| a * b)?,
+                Op::Divide => {
+                    let (a, b) = self.numbers(line)?;
+                    if b == 0.0 {
+                        return Err(error(line, "Division by zero."));
+                    }
+                    self.stack.push(Value::Number(a / b));
+                }
+                Op::Not => {
+                    let value = self.pop();
+                    self.stack.push(Value::Bool(!value.is_truthy()));
+                }
+                Op::Negate => match self.pop() {
+                    Value::Number(n) => self.stack.push(Value::Number(-n)),
+                    _ => return Err(error(line, "Operand must be a number.")),
+                },
+                Op::Print => {
+                    let value = self.pop();
+                    println!("{}", value);
+                }
+                Op::Jump(target) => {
+                    self.frame_mut().ip = target;
+                }
+                Op::JumpIfFalse(target) => {
+                    if !self.peek().is_truthy() {
+                        self.frame_mut().ip = target;
+                    }
+                }
+                Op::Call(argc) => {
+                    self.call(argc, line)?;
+                }
+                Op::Return => {
+                    let value = self.pop();
+                    let frame = self.frames.pop().expect("a frame is always running");
+                    if frame.function.is_none() {
+                        return Ok(());
+                    }
+                    self.stack.truncate(frame.base - 1);
+                    self.stack.push(value);
+                }
+            }
+        }
     }
 
     /// The callee is on the stack underneath its arguments, put there by the code that
     /// evaluated it. Nothing is moved: the arguments are already lying where the new
     /// frame's slots 0 upwards need them to be.
     fn call(&mut self, argc: usize, line: usize) -> Result<(), RuntimeError> {
-        // TODO(you): spec 4.3 again, on a stack instead of a tree: the arguments are already
-        //            lying where the callee's slots need them.
-        todo!("Vm::call")
+        let callee_index = self.stack.len().checked_sub(argc + 1)
+            .ok_or_else(|| error(line, "This value is not a function."))?;
+        let callee = self.stack[callee_index].clone();
+        let index = match callee {
+            Value::Function { index, .. } => index,
+            _ => return Err(error(line, "This value is not a function.")),
+        };
+
+        let arity = self.bytecode.functions[index].arity;
+        if argc != arity {
+            return Err(error(
+                line,
+                &format!("Expected {} arguments but got {}.", arity, argc),
+            ));
+        }
+        if self.frames.len().saturating_sub(1) >= MAX_FRAMES {
+            return Err(error(line, "Stack overflow."));
+        }
+
+        self.frames.push(Frame {
+            function: Some(index),
+            ip: 0,
+            base: callee_index + 1,
+        });
+        Ok(())
     }
 
     // --- primitives -------------------------------------------------------------------
